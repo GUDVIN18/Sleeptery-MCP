@@ -28,7 +28,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from app.include.config import config
 from app.include.logging_config import logger as log
-from app.integrations import StDiaryMCP, StPostgreSQLMCP, StSleepMCP
+from app.integrations import StDiaryMCP, StPostgreSQLMCP, StSleepMCP, StSupportMCP
 
 
 class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshToken, AccessToken]):
@@ -240,6 +240,7 @@ class SleepteryMCP:
         StSleepMCP(self.server)
         StDiaryMCP(self.server)
         StPostgreSQLMCP(self.server)
+        StSupportMCP(self.server)
 
     async def _log_registered_tools(self):
         tools = await self.server.list_tools()
