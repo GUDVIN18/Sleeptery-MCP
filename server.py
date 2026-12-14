@@ -1,4 +1,5 @@
 import asyncio
+import os
 import secrets
 import time
 from html import escape
@@ -18,6 +19,8 @@ from mcp.server.auth.provider import (
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from redis.asyncio import Redis
+from pydantic import TypeAdapter
 from sqlalchemy.engine import make_url
 from sshtunnel import SSHTunnelForwarder
 from starlette.requests import Request
@@ -46,41 +49,43 @@ class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshT
             ),
         )
 
-        self._clients: dict[str, OAuthClientInformationFull] = {}
-        self._pending: dict[str, tuple[AuthorizationCode, str | None]] = {}
-        self._codes: dict[str, AuthorizationCode] = {}
-        self._access_tokens: dict[str, AccessToken] = {}
-        self._refresh_tokens: dict[str, RefreshToken] = {}
+        self.redis = Redis.from_url(
+            os.getenv("MCP_REDIS_URL", "redis://localhost:6379/0"),
+            socket_connect_timeout=3, socket_timeout=5,
+        )
+        self.pending_codec = TypeAdapter(tuple[AuthorizationCode, str | None])
+
+    async def _load(self, key, model):
+        raw = await self.redis.get(key)
+        return model.model_validate_json(raw) if raw else None
 
     def _matches_api_token(self, token: str) -> bool:
         api_token = config.MCP_API_TOKEN
         return bool(api_token) and secrets.compare_digest(token.encode(), api_token.encode())
 
     async def get_client(self, client_id: str):
-        return self._clients.get(client_id)
+        raw = await self.redis.hget("mcp:oauth:clients", client_id)
+        return OAuthClientInformationFull.model_validate_json(raw) if raw else None
 
     async def register_client(self, client_info: OAuthClientInformationFull):
         for uri in client_info.redirect_uris or []:
             loopback = uri.scheme == "http" and uri.host in {"localhost", "127.0.0.1", "[::1]"}
             if (uri.scheme != "https" and not loopback) or uri.fragment or not uri.host:
                 raise RegistrationError("invalid_redirect_uri", "Use HTTPS or a loopback HTTP URL")
-        if len(client_info.model_dump_json()) > 8192 or len(self._clients) >= 1024:
+        data = client_info.model_dump_json()
+        if len(data) > 8192 or not await self.redis.eval("""
+            if redis.call('HLEN', KEYS[1]) >= 1024 then return 0 end
+            return redis.call('HSETNX', KEYS[1], ARGV[1], ARGV[2])
+        """, 1, "mcp:oauth:clients", client_info.client_id, data):
             raise RegistrationError("invalid_client_metadata", "Client registration limit reached")
-        self._clients[client_info.client_id] = client_info
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams):
         if params.resource not in (None, self.resource_url):
             raise AuthorizeError("invalid_target", "Unknown MCP resource")
 
         now = time.time()
-        self._pending = {
-            key: entry for key, entry in self._pending.items()
-            if entry[0].expires_at > now
-        }
-        if len(self._pending) >= 256:
-            raise AuthorizeError("temporarily_unavailable", "Too many pending logins")
         login_id = secrets.token_urlsafe(32)
-        self._pending[login_id] = (
+        pending = (
             AuthorizationCode(
                 code=secrets.token_urlsafe(32),
                 scopes=params.scopes or self.scopes,
@@ -93,51 +98,64 @@ class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshT
             ),
             params.state,
         )
+        if not await self.redis.eval("""
+            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+            if redis.call('ZCARD', KEYS[1]) >= 256 then return 0 end
+            redis.call('ZADD', KEYS[1], ARGV[2], KEYS[2])
+            redis.call('SET', KEYS[2], ARGV[3], 'EX', 300)
+            return 1
+        """, 2, "mcp:oauth:pending-index", f"mcp:oauth:pending:{login_id}",
+            now, now + 300, self.pending_codec.dump_json(pending)):
+            raise AuthorizeError("temporarily_unavailable", "Too many pending logins")
         return f"{self.issuer_url}{self.login_path}/{login_id}"
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str):
-        return self._codes.get(authorization_code)
+        return await self._load(f"mcp:oauth:code:{authorization_code}", AuthorizationCode)
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode,
     ) -> OAuthToken:
-        if self._codes.pop(authorization_code.code, None) is None:
-            raise TokenError("invalid_grant")
-        return self._issue_tokens(client, authorization_code.scopes)
+        return await self._issue_tokens(client, authorization_code.scopes,
+                                        f"mcp:oauth:code:{authorization_code.code}")
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str):
-        return self._refresh_tokens.get(refresh_token)
+        return await self._load(f"mcp:oauth:refresh:{refresh_token}", RefreshToken)
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str],
     ) -> OAuthToken:
-        if self._refresh_tokens.pop(refresh_token.token, None) is None:
-            raise TokenError("invalid_grant")
-        return self._issue_tokens(client, scopes)
+        return await self._issue_tokens(client, scopes, f"mcp:oauth:refresh:{refresh_token.token}")
 
-    def _issue_tokens(self, client: OAuthClientInformationFull, scopes: list[str]) -> OAuthToken:
+    async def _issue_tokens(self, client, scopes, grant_key: str) -> OAuthToken:
         now = int(time.time())
         access = secrets.token_urlsafe(32)
         refresh = None
         access_lifetime = 3600
-        self._access_tokens = {
-            key: token for key, token in self._access_tokens.items()
-            if token.expires_at is not None and token.expires_at > now
-        }
-        self._access_tokens[access] = AccessToken(
+        access_data = AccessToken(
             token=access, client_id=client.client_id, scopes=scopes,
             expires_at=now + access_lifetime, resource=self.resource_url,
         )
         if "refresh_token" in client.grant_types:
             refresh = secrets.token_urlsafe(32)
-            self._refresh_tokens = {
-                key: token for key, token in self._refresh_tokens.items()
-                if token.expires_at is not None and token.expires_at > now
-            }
-            self._refresh_tokens[refresh] = RefreshToken(
+            refresh_data = RefreshToken(
                 token=refresh, client_id=client.client_id, scopes=scopes, expires_at=now + 30 * 86400,
                 resource=self.resource_url,
             )
+        # Consume and replace a grant in one Redis operation across workers.
+        if not await self.redis.eval("""
+            local raw = redis.call('GET', KEYS[1])
+            if not raw or cjson.decode(raw).client_id ~= ARGV[1] then return 0 end
+            redis.call('DEL', KEYS[1])
+            redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+            if #KEYS == 3 then
+                redis.call('SET', KEYS[3], ARGV[4], 'EX', ARGV[5])
+            end
+            return 1
+        """, 3 if refresh else 2, grant_key, f"mcp:oauth:access:{access}",
+            *([f"mcp:oauth:refresh:{refresh}"] if refresh else []),
+            client.client_id, access_data.model_dump_json(), access_lifetime,
+            refresh_data.model_dump_json() if refresh else "", 30 * 86400):
+            raise TokenError("invalid_grant")
         return OAuthToken(
             access_token=access, refresh_token=refresh, expires_in=access_lifetime, scope=" ".join(scopes),
         )
@@ -147,7 +165,7 @@ class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshT
             return AccessToken(
                 token=token, client_id="sleeptery", scopes=self.scopes, resource=self.resource_url,
             )
-        return self._access_tokens.get(token)
+        return await self._load(f"mcp:oauth:access:{token}", AccessToken)
 
     async def login(self, request: Request) -> Response:
         headers = {
@@ -156,7 +174,9 @@ class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshT
             "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
         }
         login_id = request.path_params["login_id"]
-        pending = self._pending.get(login_id)
+        key = f"mcp:oauth:pending:{login_id}"
+        raw = await self.redis.get(key)
+        pending = self.pending_codec.validate_json(raw) if raw else None
         if pending is None or pending[0].expires_at <= time.time():
             return HTMLResponse("Срок запроса истёк. Начните вход заново.", status_code=400, headers=headers)
 
@@ -173,14 +193,17 @@ class OAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, RefreshT
             fields = parse_qs(body.decode("ascii", errors="replace"))
             if self._matches_api_token(fields.get("token", [""])[0]):
                 now = time.time()
-                if self._pending.pop(login_id, None) is None or code.expires_at <= now:
+                if code.expires_at <= now:
                     return Response(status_code=400, headers=headers)
                 code.expires_at = now + 60
-                self._codes = {
-                    key: entry for key, entry in self._codes.items()
-                    if entry.expires_at > now
-                }
-                self._codes[code.code] = code
+                if not await self.redis.eval("""
+                    if not redis.call('GETDEL', KEYS[1]) then return 0 end
+                    redis.call('ZREM', KEYS[2], KEYS[1])
+                    redis.call('SET', KEYS[3], ARGV[1], 'EX', 60)
+                    return 1
+                """, 3, key, "mcp:oauth:pending-index", f"mcp:oauth:code:{code.code}",
+                    code.model_dump_json()):
+                    return Response(status_code=400, headers=headers)
                 return RedirectResponse(
                     construct_redirect_uri(
                         str(code.redirect_uri), code=code.code, state=state, iss=self.issuer_url,

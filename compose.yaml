@@ -5,12 +5,29 @@ services:
       - "0.0.0.0:8800:8800"
     env_file:
       - .env
+    depends_on:
+      oauth-redis:
+        condition: service_healthy
     environment:
+      MCP_REDIS_URL: redis://oauth-redis:6379/0
       MCP_HOST: 0.0.0.0
     volumes:
       - mcp_logs:/app/app/logs
       - /root/.ssh/id_ed25519:/run/secrets/ssh_key:ro
     restart: always
 
+  oauth-redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]
+    volumes:
+      - oauth_data:/data
+    restart: always
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
+  oauth_data:
   mcp_logs:
