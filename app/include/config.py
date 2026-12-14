@@ -20,6 +20,11 @@ class Config(BaseSettings):
         description="URL PostgreSQL для инструментов ИИ",
         validation_alias='DB_AI_URL',
     )
+    DB_ST_SUPPORT_URL: str | None = Field(
+        None,
+        description="URL PostgreSQL для инструментов поддержки",
+        validation_alias='DB_ST_SUPPORT_URL',
+    )
     PROD_IP: str = Field(..., validation_alias='PROD_IP')
     SSH_KEY_PATH: str = Field(..., validation_alias='SSH_KEY_PATH')
     
