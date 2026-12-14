@@ -15,6 +15,9 @@ services:
       - mcp_logs:/app/app/logs
       - /root/.ssh/id_ed25519:/run/secrets/ssh_key:ro
     restart: always
+    networks:
+      - default
+      - sleeptery
 
   oauth-redis:
     image: redis:7.4-alpine
@@ -31,3 +34,7 @@ services:
 volumes:
   oauth_data:
   mcp_logs:
+
+networks:
+  sleeptery:
+    external: true
