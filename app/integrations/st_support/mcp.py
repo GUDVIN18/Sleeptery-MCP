@@ -33,7 +33,7 @@ class StSupportMCP:
 
 
         @self.server.tool()
-        async def get_tables_db(database_name: str):
+        async def get_tables_db_st_support(database_name: str):
             """
                 Получить имена таблиц в выбранной базе.
 
@@ -46,7 +46,7 @@ class StSupportMCP:
 
 
         @self.server.tool()
-        async def get_columns_db(
+        async def get_columns_db_st_support(
             database_name: str, 
             table_name: str
         ):
@@ -63,7 +63,7 @@ class StSupportMCP:
 
 
         @self.server.tool()
-        async def execute_query_db(
+        async def execute_query_db_st_support(
             database_name: str,
             query: str,
             values: dict[str, Any] | None = None,
